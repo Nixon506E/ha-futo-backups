@@ -1,0 +1,36 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to FUTO Backups",
+        "description": "Enter your running restic endpoint and repository credentials.",
+        "data": {
+          "proxy_url": "Restic URL",
+          "repository_id": "Repository ID",
+          "session_token": "Session token",
+          "restic_password": "Restic repository password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach restic or unlock/initialize the repository. Check the URL, credentials, and password."
+    },
+    "abort": {
+      "already_configured": "This repository ID is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Update session token",
+        "description": "Replace the restic session token when it rotates.",
+        "data": {
+          "session_token": "Session token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to reach restic or unlock the repository with this session token. Check the token and try again."
+    }
+  }
+}

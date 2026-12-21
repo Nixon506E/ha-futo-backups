@@ -1,0 +1,12 @@
+{
+  "domain": "futo_backups",
+  "name": "FUTO Backups",
+  "codeowners": ["@nixon506e"],
+  "config_flow": true,
+  "dependencies": ["backup"],
+  "documentation": "https://github.com/Nixon506E/ha-futo-backups",
+  "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/Nixon506E/ha-futo-backups/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
