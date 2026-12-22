@@ -176,7 +176,7 @@ def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
         member_dir = stage_dir / stem
         member_dir.mkdir(exist_ok=True)
         with tarfile.open(plain_tar, "r:", bufsize=CHUNK_SIZE) as inner:
-            inner.extractall(member_dir, filter="data")
+            inner.extractall(member_dir, filter="tar")
         plain_tar.unlink()
         unpacked_members.append({"name": stem, "gzipped": gzipped})
     
