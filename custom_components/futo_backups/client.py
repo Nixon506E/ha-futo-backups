@@ -175,12 +175,19 @@ def _ensure_dir(path: Path) -> str:
 class ResticClient:
     """Async wrapper around the restic CLI for FUTO Backups restic endpoints."""
 
-    def __init__(self, config: dict[str, Any], cache_dir: str, binary: str) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        cache_dir: str,
+        staging_dir: str,
+        binary: str,
+    ) -> None:
         self._config = config
         self._cache_dir = cache_dir
+        self._staging_dir = staging_dir
         self._binary = binary
         self._lock = asyncio.Lock()
-
+    
     @classmethod
     async def async_from_mapping(
         cls,
@@ -193,7 +200,9 @@ class ResticClient:
         proxy_url = data[CONF_PROXY_URL].rstrip("/")
         repo_url = proxy_url if proxy_url.startswith("rest:") else f"rest:{proxy_url}"
         cache_path = Path(hass.config.path(".storage", CACHE_DIR_NAME, cache_subdir))
+        staging_path = Path(hass.config.path(".storage", CACHE_DIR_NAME, "staging"))
         cache_dir = await hass.async_add_executor_job(_ensure_dir, cache_path)
+        staging_dir = await hass.async_add_executor_job(_ensure_dir, staging_path)
         return cls(
             config={
                 "backend": "rest",
@@ -203,6 +212,7 @@ class ResticClient:
                 "password": data[CONF_RESTIC_PASSWORD],
             },
             cache_dir=cache_dir,
+            staging_dir=staging_dir,
             binary=binary,
         )
 
@@ -394,7 +404,17 @@ class ResticClient:
             json.dumps(backup.as_dict()).encode("utf-8")
         ).decode("ascii")
     
-        if backup.protected:
+        free_bytes = (
+            await asyncio.to_thread(shutil.disk_usage, self._staging_dir)
+        ).free
+        if backup.protected or (backup.size and free_bytes < backup.size * 2):
+            if not backup.protected:
+                _LOGGER.warning(
+                    "Insufficient staging space for %s (%d free, %d backup); streaming raw via --stdin",
+                    backup.backup_id,
+                    free_bytes,
+                    backup.size,
+                )
             async with self._lock:
                 await self._run_backup_with_logs(
                     "--stdin",
@@ -413,7 +433,11 @@ class ResticClient:
                 )
             return
     
-        work_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="futo_ha_up_"))
+        work_dir = Path(
+            await asyncio.to_thread(
+                tempfile.mkdtemp, prefix="futo_ha_up_", dir=self._staging_dir
+            )
+        )
         try:
             outer_tar = work_dir / f"{backup.backup_id}.tar"
             stage_dir = work_dir / "stage"
@@ -585,7 +609,7 @@ class ResticClient:
         total_bytes = backup.size or 0
         bytes_read = 0
         last_log = 0.0
-    
+        
         def _log_download_progress(chunk_len: int) -> None:
             nonlocal bytes_read, last_log
             bytes_read += chunk_len
@@ -603,10 +627,12 @@ class ResticClient:
                     )
                 else:
                     _LOGGER.info("restic download %s: %d bytes", backup_id, bytes_read)
-    
+        
         if MODE_UNPACKED in tags:
             work_dir = Path(
-                await asyncio.to_thread(tempfile.mkdtemp, prefix="futo_ha_dl_")
+                await asyncio.to_thread(
+                    tempfile.mkdtemp, prefix="futo_ha_dl_", dir=self._staging_dir
+                )
             )
             try:
                 restored_dir = work_dir / "restored"
@@ -630,7 +656,7 @@ class ResticClient:
             finally:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
             return
-    
+        
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -645,7 +671,7 @@ class ResticClient:
             )
         except OSError as err:
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
-    
+        
         assert proc.stdout is not None
         assert proc.stderr is not None
         completed = False
@@ -660,7 +686,7 @@ class ResticClient:
             if not completed and proc.returncode is None:
                 proc.terminate()
                 await proc.wait()
-    
+        
         if proc.returncode != 0:
             raise BackupAgentError(
                 f"restic dump failed: {stderr.decode(errors='replace').strip()}"
