@@ -144,23 +144,41 @@ def _decompress_member_fast(gz_path: Path, plain_path: Path) -> None:
 
 
 def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
-    """Extract outer .tar and gunzip inner *.tar.gz files for deduplication."""
-    gzipped_members: list[str] = []
-    with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
-        outer.extractall(stage_dir, filter="data")
-
-    outer_tar.unlink(missing_ok=True)
-
-    for gz_path in sorted(stage_dir.glob("*.tar.gz")):
-        plain_path = gz_path.with_suffix("")
-        _decompress_member_fast(gz_path, plain_path)
-        gz_path.unlink()
-        gzipped_members.append(plain_path.name)
-
-    (stage_dir / MANIFEST_FILE).write_text(
-        json.dumps({"gzipped_tar_members": gzipped_members}),
-        encoding="utf-8",
-    )
+        """Extract outer .tar and unpack top-level Home Assistant component archives."""
+        unpacked_members: list[dict[str, Any]] = []
+        with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
+            outer.extractall(stage_dir, filter="data")
+        
+        outer_tar.unlink(missing_ok=True)
+        
+        for archive_path in sorted(stage_dir.iterdir()):
+            if not archive_path.is_file():
+                continue
+            name = archive_path.name
+            if name.endswith(".tar.gz") and _is_gzip_file(archive_path):
+                stem = name.removesuffix(".tar.gz")
+                plain_tar = stage_dir / f"{stem}.tar"
+                _decompress_member_fast(archive_path, plain_tar)
+                archive_path.unlink()
+                gzipped = True
+            elif name.endswith(".tar"):
+                stem = name.removesuffix(".tar")
+                plain_tar = archive_path
+                gzipped = False
+            else:
+                continue
+        
+            member_dir = stage_dir / stem
+            member_dir.mkdir(exist_ok=True)
+            with tarfile.open(plain_tar, "r:", bufsize=CHUNK_SIZE) as inner:
+                inner.extractall(member_dir, filter="data")
+            plain_tar.unlink()
+            unpacked_members.append({"name": stem, "gzipped": gzipped})
+        
+        (stage_dir / MANIFEST_FILE).write_text(
+            json.dumps({"unpacked_tar_members": unpacked_members}),
+            encoding="utf-8",
+        )
 
 
 def _tar_member_header(path: Path, arcname: str) -> bytes:
@@ -685,39 +703,62 @@ class ResticClient:
                         backup_id=backup_id,
                         expected_bytes=total_bytes,
                     )
-            
+        
                 manifest_path = restored_dir / MANIFEST_FILE
-                gzipped_names: set[str] = set()
+                unpacked_names: set[str] = set()
+                legacy_gzipped = False
                 if await asyncio.to_thread(manifest_path.exists):
                     manifest_raw = await asyncio.to_thread(
                         manifest_path.read_text, encoding="utf-8"
                     )
-                    gzipped_names = set(
-                        json.loads(manifest_raw).get("gzipped_tar_members", [])
-                    )
+                    manifest_data = json.loads(manifest_raw)
+                    unpacked_names = {
+                        item["name"]
+                        for item in manifest_data.get("unpacked_tar_members", [])
+                    }
+                    legacy_gzipped = bool(manifest_data.get("gzipped_tar_members"))
                     await asyncio.to_thread(manifest_path.unlink, True)
-            
-                items = await asyncio.to_thread(
-                    lambda: sorted(p for p in restored_dir.iterdir() if p.is_file())
-                )
-                for item in items:
-                    if item.name in gzipped_names:
-                        send_path = restored_dir / f"{item.name}.gz"
-                        arcname = send_path.name
+        
+                backup_json = restored_dir / "backup.json"
+                if (unpacked_names or legacy_gzipped) and await asyncio.to_thread(
+                    backup_json.exists
+                ):
+                    meta = json.loads(
                         await asyncio.to_thread(
-                            _compress_member_fast, item, send_path
+                            backup_json.read_text, encoding="utf-8"
                         )
-                        await asyncio.to_thread(item.unlink, True)
+                    )
+                    meta["compressed"] = False
+                    await asyncio.to_thread(
+                        backup_json.write_text,
+                        json.dumps(meta),
+                        encoding="utf-8",
+                    )
+        
+                def _pack_subdir(src_dir: Path, dst_tar: Path) -> None:
+                    with tarfile.open(dst_tar, "w:", bufsize=CHUNK_SIZE) as inner:
+                        for child in sorted(src_dir.iterdir()):
+                            inner.add(child, arcname=child.name)
+                    shutil.rmtree(src_dir, ignore_errors=True)
+        
+                entries = await asyncio.to_thread(
+                    lambda: sorted(restored_dir.iterdir())
+                )
+                for entry in entries:
+                    if entry.is_dir() and entry.name in unpacked_names:
+                        send_path = restored_dir / f"{entry.name}.tar"
+                        await asyncio.to_thread(_pack_subdir, entry, send_path)
+                    elif entry.is_file():
+                        send_path = entry
                     else:
-                        send_path = item
-                        arcname = item.name
-            
+                        continue
+        
                     header = await asyncio.to_thread(
-                        _tar_member_header, send_path, arcname
+                        _tar_member_header, send_path, send_path.name
                     )
                     _log_download_progress(len(header))
                     yield header
-            
+        
                     payload_bytes = 0
                     handle = await asyncio.to_thread(send_path.open, "rb")
                     try:
@@ -730,13 +771,13 @@ class ResticClient:
                     finally:
                         await asyncio.to_thread(handle.close)
                         await asyncio.to_thread(send_path.unlink, True)
-            
+        
                     rem = payload_bytes % 512
                     if rem:
                         pad = b"\x00" * (512 - rem)
                         _log_download_progress(len(pad))
                         yield pad
-            
+        
                 trailer = b"\x00" * 1024
                 _log_download_progress(len(trailer))
                 yield trailer
