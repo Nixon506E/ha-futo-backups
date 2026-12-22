@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import bz2
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import suppress
 import gzip
 import hashlib
@@ -137,7 +137,7 @@ def _decompress_member_fast(gz_path: Path, plain_path: Path) -> None:
                 check=True,
             )
         return
-    
+
     with gzip.open(gz_path, "rb") as src, plain_path.open("wb") as dst:
         shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
 
@@ -148,42 +148,136 @@ def _is_gzip_file(path: Path) -> bool:
         return src.read(2) == b"\x1f\x8b"
 
 
-def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
-    """Extract outer .tar and unpack top-level Home Assistant component archives."""
+def _unpack_outer_tar(
+    outer_tar: Path,
+    stage_dir: Path,
+    on_fraction: Callable[[float], None] | None = None,
+) -> None:
+    """Extract outer .tar and unpack component archives with byte-based progress."""
     unpacked_members: list[dict[str, Any]] = []
     with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
         outer.extractall(stage_dir, filter="data")
-    
+
     outer_tar.unlink(missing_ok=True)
-    
-    for archive_path in sorted(stage_dir.iterdir()):
-        if not archive_path.is_file():
+
+    archives: list[tuple[Path, str, bool]] = []
+    for path in sorted(stage_dir.iterdir()):
+        if not path.is_file():
             continue
-        name = archive_path.name
-        if name.endswith(".tar.gz") and _is_gzip_file(archive_path):
-            stem = name.removesuffix(".tar.gz")
+        if path.name.endswith(".tar.gz") and _is_gzip_file(path):
+            archives.append((path, path.name.removesuffix(".tar.gz"), True))
+        elif path.name.endswith(".tar"):
+            archives.append((path, path.name.removesuffix(".tar"), False))
+
+    total_archive_bytes = sum(path.stat().st_size for path, _, _ in archives)
+    done_archive_bytes = 0
+    last_emit = 0.0
+
+    def _emit(current_bytes: float, force: bool = False) -> None:
+        nonlocal last_emit
+        if on_fraction is None or total_archive_bytes <= 0:
+            return
+        now = time.monotonic()
+        if not force and now - last_emit < 0.25:
+            return
+        last_emit = now
+        on_fraction(min(1.0, current_bytes / total_archive_bytes))
+
+    for archive_path, stem, gzipped in archives:
+        weight = archive_path.stat().st_size
+        if gzipped:
             plain_tar = stage_dir / f"{stem}.tar"
             _decompress_member_fast(archive_path, plain_tar)
             archive_path.unlink()
-            gzipped = True
-        elif name.endswith(".tar"):
-            stem = name.removesuffix(".tar")
-            plain_tar = archive_path
-            gzipped = False
+            extract_base = done_archive_bytes + weight * 0.35
+            extract_span = weight * 0.65
+            _emit(extract_base, force=True)
         else:
-            continue
-    
+            plain_tar = archive_path
+            extract_base = float(done_archive_bytes)
+            extract_span = float(weight)
+
+        plain_size = max(plain_tar.stat().st_size, 1)
         member_dir = stage_dir / stem
         member_dir.mkdir(exist_ok=True)
         with tarfile.open(plain_tar, "r:", bufsize=CHUNK_SIZE) as inner:
-            inner.extractall(member_dir, filter="tar")
+            for member in inner:
+                inner.extract(member, path=member_dir, filter="tar")
+                tar_pos = min(1.0, (member.offset + max(member.size, 0)) / plain_size)
+                _emit(extract_base + extract_span * tar_pos)
+
         plain_tar.unlink()
+        done_archive_bytes += weight
+        _emit(float(done_archive_bytes), force=True)
         unpacked_members.append({"name": stem, "gzipped": gzipped})
-    
+
     (stage_dir / MANIFEST_FILE).write_text(
         json.dumps({"unpacked_tar_members": unpacked_members}),
         encoding="utf-8",
     )
+
+
+def _tar_bytes_header(arcname: str, size: int, mtime: int = 0) -> bytes:
+    """Build a POSIX tar header for a regular member with a known byte size."""
+    info = tarfile.TarInfo(name=arcname)
+    info.size = size
+    info.mtime = mtime
+    info.mode = 0o644
+    info.type = tarfile.REGTYPE
+    return info.tobuf(tarfile.PAX_FORMAT)
+
+
+def _build_tar_entry_header(src_dir: Path, child: Path) -> tuple[bytes, int]:
+    """Return `(header_bytes, payload_size)` for one entry inside `src_dir`."""
+    rel_name = child.relative_to(src_dir).as_posix()
+    lstat = child.lstat()
+    info = tarfile.TarInfo(name=rel_name)
+    info.mtime = int(lstat.st_mtime)
+    info.mode = lstat.st_mode & 0o7777
+    if child.is_symlink():
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(child)
+        return info.tobuf(tarfile.PAX_FORMAT), 0
+    if child.is_dir():
+        info.type = tarfile.DIRTYPE
+        return info.tobuf(tarfile.PAX_FORMAT), 0
+    if child.is_file():
+        info.type = tarfile.REGTYPE
+        info.size = lstat.st_size
+        return info.tobuf(tarfile.PAX_FORMAT), lstat.st_size
+    return b"", 0
+
+
+def _measure_dir_tar(src_dir: Path) -> int:
+    """Compute the exact byte length of `_iter_dir_as_tar(src_dir)` via lstat."""
+    total = 1024
+    for child in sorted(src_dir.rglob("*")):
+        header, payload = _build_tar_entry_header(src_dir, child)
+        if not header:
+            continue
+        rem = payload % 512
+        pad = (512 - rem) if rem else 0
+        total += len(header) + payload + pad
+    return total
+
+
+def _iter_dir_as_tar(src_dir: Path) -> Iterator[bytes]:
+    """Yield a valid uncompressed POSIX tar stream for `src_dir` file by file."""
+    for child in sorted(src_dir.rglob("*")):
+        header, payload = _build_tar_entry_header(src_dir, child)
+        if not header:
+            continue
+        yield header
+        if payload > 0:
+            written = 0
+            with child.open("rb") as src:
+                while buf := src.read(CHUNK_SIZE):
+                    written += len(buf)
+                    yield buf
+            rem = written % 512
+            if rem:
+                yield b"\x00" * (512 - rem)
+    yield b"\x00" * 1024
 
 
 def _tar_member_header(path: Path, arcname: str) -> bytes:
@@ -197,27 +291,6 @@ def _tar_member_header(path: Path, arcname: str) -> bytes:
     return info.tobuf(tarfile.PAX_FORMAT)
 
 
-def _compress_member_fast(plain_path: Path, gz_path: Path) -> None:
-    """Compress one inner tar using native pigz/gzip -1 when available."""
-    compressor = shutil.which("pigz") or shutil.which("gzip")
-    if compressor:
-        import subprocess
-    
-        with gz_path.open("wb") as out_f:
-            subprocess.run(
-                [compressor, "-1", "-c", str(plain_path)],
-                stdout=out_f,
-                check=True,
-            )
-        return
-    
-    with plain_path.open("rb") as src, gz_path.open("wb") as raw_out:
-        with gzip.GzipFile(
-            filename="", mode="wb", compresslevel=1, fileobj=raw_out, mtime=0
-        ) as dst:
-            shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
-
-
 def _ensure_dir(path: Path) -> str:
     """Create directory if missing and return its string path."""
     path.mkdir(parents=True, exist_ok=True)
@@ -226,7 +299,7 @@ def _ensure_dir(path: Path) -> str:
 
 class ResticClient:
     """Async wrapper around the restic CLI for FUTO Backups restic endpoints."""
-
+    
     def __init__(
         self,
         config: dict[str, Any],
@@ -267,7 +340,7 @@ class ResticClient:
             staging_dir=staging_dir,
             binary=binary,
         )
-
+    
     def _build_env_and_args(self) -> tuple[dict[str, str], list[str]]:
         env = {
             **os.environ,
@@ -281,7 +354,7 @@ class ResticClient:
         if self._config.get("rest_password"):
             env["RESTIC_REST_PASSWORD"] = self._config["rest_password"]
         return env, extra_args
-
+    
     async def _run(
         self, *args: str, cwd: Path | None = None, timeout: float = 180.0
     ) -> bytes:
@@ -315,7 +388,7 @@ class ResticClient:
                 f"restic {args[0]} failed: {stderr.decode(errors='replace').strip()}"
             )
         return stdout
-
+    
     async def _run_backup_with_logs(
         self,
         *backup_args: str,
@@ -373,8 +446,13 @@ class ResticClient:
                         else reported_done
                     )
                     total_bytes = int(event.get("total_bytes", 0)) or expected_bytes
-                    if on_progress is not None and stdin_stream is None and bytes_done:
-                        on_progress(bytes_uploaded=bytes_done)
+                    if (
+                        on_progress is not None
+                        and stdin_stream is None
+                        and total_bytes > 0
+                    ):
+                        fraction = min(1.0, bytes_done / total_bytes)
+                        on_progress(bytes_uploaded=int(expected_bytes * fraction))
     
                     now = time.monotonic()
                     if now - last_log >= 10.0:
@@ -440,130 +518,6 @@ class ResticClient:
         if proc.returncode != 0:
             err_text = b"".join(stderr_chunks).decode(errors="replace").strip()
             raise BackupAgentError(f"restic backup failed: {err_text}")
-    
-    async def async_verify_or_init(self) -> None:
-        """Verify repository access, initializing only when no repo exists yet."""
-        async with self._lock:
-            try:
-                await self._run("snapshots", "--json")
-            except BackupAgentError as err:
-                msg = str(err).lower()
-                if (
-                    "is there a repository at the following location" in msg
-                    or "unable to open config file" in msg
-                    or "no such file or directory" in msg
-                ):
-                    await self._run("init")
-                    return
-                raise
-    
-    async def async_upload(
-        self,
-        backup: AgentBackup,
-        stream: AsyncIterator[bytes],
-        on_progress: OnProgressCallback,
-    ) -> None:
-        """Upload unpacked inner tars when unencrypted, or raw stream if encrypted."""
-        encoded = base64.urlsafe_b64encode(
-            json.dumps(backup.as_dict()).encode("utf-8")
-        ).decode("ascii")
-    
-        free_bytes = (
-            await asyncio.to_thread(shutil.disk_usage, self._staging_dir)
-        ).free
-        if backup.protected or (backup.size and free_bytes < backup.size * 2):
-            if not backup.protected:
-                _LOGGER.warning(
-                    "Insufficient staging space for %s (%d free, %d backup); streaming raw via --stdin",
-                    backup.backup_id,
-                    free_bytes,
-                    backup.size,
-                )
-            async with self._lock:
-                await self._run_backup_with_logs(
-                    "--stdin",
-                    "--stdin-filename",
-                    f"{backup.backup_id}.tar",
-                    "--tag",
-                    f"{ID_PREFIX}{backup.backup_id}",
-                    "--tag",
-                    f"{META_PREFIX}{encoded}",
-                    "--tag",
-                    MODE_RAW,
-                    backup_id=backup.backup_id,
-                    expected_bytes=backup.size,
-                    on_progress=on_progress,
-                    stdin_stream=stream,
-                )
-            return
-    
-        work_dir = Path(
-            await asyncio.to_thread(
-                tempfile.mkdtemp, prefix="futo_ha_up_", dir=self._staging_dir
-            )
-        )
-        try:
-            outer_tar = work_dir / f"{backup.backup_id}.tar"
-            stage_dir = work_dir / "stage"
-            await asyncio.to_thread(stage_dir.mkdir)
-    
-            bytes_sent = 0
-            handle = await asyncio.to_thread(outer_tar.open, "wb")
-            try:
-                async for chunk in stream:
-                    await asyncio.to_thread(handle.write, chunk)
-                    bytes_sent += len(chunk)
-                    on_progress(bytes_uploaded=bytes_sent)
-            finally:
-                await asyncio.to_thread(handle.close)
-    
-            await asyncio.to_thread(_unpack_outer_tar, outer_tar, stage_dir)
-            await asyncio.to_thread(outer_tar.unlink, True)
-    
-            async with self._lock:
-                await self._run_backup_with_logs(
-                    ".",
-                    "--tag",
-                    f"{ID_PREFIX}{backup.backup_id}",
-                    "--tag",
-                    f"{META_PREFIX}{encoded}",
-                    "--tag",
-                    MODE_UNPACKED,
-                    backup_id=backup.backup_id,
-                    expected_bytes=backup.size,
-                    cwd=stage_dir,
-                    on_progress=on_progress,
-                )
-        finally:
-            await asyncio.to_thread(shutil.rmtree, work_dir, True)
-    
-    async def _find_snapshots(self) -> list[tuple[str, AgentBackup, list[str]]]:
-        raw = await self._run("snapshots", "--json")
-        results: list[tuple[str, AgentBackup, list[str]]] = []
-        for snap in json.loads(raw or b"[]"):
-            tags: list[str] = snap.get("tags") or []
-            for tag in tags:
-                if tag.startswith(META_PREFIX):
-                    try:
-                        payload = base64.urlsafe_b64decode(tag[len(META_PREFIX) :])
-                        backup = AgentBackup.from_dict(json.loads(payload))
-                        snap_id = snap["id"]
-                    except (ValueError, TypeError, KeyError):
-                        break
-                    results.append((snap_id, backup, tags))
-                    break
-        return results
-    
-    async def async_list(self) -> list[AgentBackup]:
-        async with self._lock:
-            return [backup for _, backup, _ in await self._find_snapshots()]
-    
-    async def async_get(self, backup_id: str) -> tuple[str, AgentBackup, list[str]]:
-        async with self._lock:
-            for snap_id, backup, tags in await self._find_snapshots():
-                if backup.backup_id == backup_id:
-                    return snap_id, backup, tags
-        raise BackupNotFound(f"Backup {backup_id} not found")
     
     async def _run_restore_with_logs(
         self,
@@ -668,12 +622,162 @@ class ResticClient:
             err_text = b"".join(stderr_chunks).decode(errors="replace").strip()
             raise BackupAgentError(f"restic restore failed: {err_text}")
     
+    async def async_verify_or_init(self) -> None:
+        """Verify repository access, initializing only when no repo exists yet."""
+        async with self._lock:
+            try:
+                await self._run("snapshots", "--json")
+            except BackupAgentError as err:
+                msg = str(err).lower()
+                if (
+                    "is there a repository at the following location" in msg
+                    or "unable to open config file" in msg
+                    or "no such file or directory" in msg
+                ):
+                    await self._run("init")
+                    return
+                raise
+    
+    async def async_upload(
+        self,
+        backup: AgentBackup,
+        stream: AsyncIterator[bytes],
+        on_progress: OnProgressCallback,
+    ) -> None:
+        """Upload unpacked component files when unencrypted, or raw stream if encrypted."""
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(backup.as_dict()).encode("utf-8")
+        ).decode("ascii")
+    
+        free_bytes = (
+            await asyncio.to_thread(shutil.disk_usage, self._staging_dir)
+        ).free
+        if backup.protected or (backup.size and free_bytes < backup.size * 2):
+            if not backup.protected:
+                _LOGGER.warning(
+                    "Insufficient staging space for %s (%d free, %d backup); streaming raw via --stdin",
+                    backup.backup_id,
+                    free_bytes,
+                    backup.size,
+                )
+            async with self._lock:
+                await self._run_backup_with_logs(
+                    "--stdin",
+                    "--stdin-filename",
+                    f"{backup.backup_id}.tar",
+                    "--tag",
+                    f"{ID_PREFIX}{backup.backup_id}",
+                    "--tag",
+                    f"{META_PREFIX}{encoded}",
+                    "--tag",
+                    MODE_RAW,
+                    backup_id=backup.backup_id,
+                    expected_bytes=backup.size,
+                    on_progress=on_progress,
+                    stdin_stream=stream,
+                )
+            return
+    
+        work_dir = Path(
+            await asyncio.to_thread(
+                tempfile.mkdtemp, prefix="futo_ha_up_", dir=self._staging_dir
+            )
+        )
+        try:
+            outer_tar = work_dir / f"{backup.backup_id}.tar"
+            stage_dir = work_dir / "stage"
+            await asyncio.to_thread(stage_dir.mkdir)
+    
+            total = backup.size or 0
+            stage_end = int(total * 0.10)
+            unpack_span = int(total * 0.10)
+            upload_start = stage_end + unpack_span
+            upload_span = max(total - upload_start, 0)
+    
+            bytes_sent = 0
+            handle = await asyncio.to_thread(outer_tar.open, "wb")
+            try:
+                async for chunk in stream:
+                    await asyncio.to_thread(handle.write, chunk)
+                    bytes_sent += len(chunk)
+                    if total:
+                        frac = min(1.0, bytes_sent / total)
+                        on_progress(bytes_uploaded=int(stage_end * frac))
+            finally:
+                await asyncio.to_thread(handle.close)
+    
+            loop = asyncio.get_running_loop()
+    
+            def _report_unpack(frac: float) -> None:
+                if total:
+                    clamped = min(1.0, frac)
+                    loop.call_soon_threadsafe(
+                        lambda f=clamped: on_progress(
+                            bytes_uploaded=stage_end + int(unpack_span * f)
+                        )
+                    )
+    
+            await asyncio.to_thread(
+                _unpack_outer_tar, outer_tar, stage_dir, _report_unpack
+            )
+            await asyncio.to_thread(outer_tar.unlink, True)
+    
+            def _restic_progress(*, bytes_uploaded: int) -> None:
+                if total:
+                    frac = min(1.0, bytes_uploaded / total)
+                    on_progress(bytes_uploaded=upload_start + int(upload_span * frac))
+    
+            async with self._lock:
+                await self._run_backup_with_logs(
+                    ".",
+                    "--tag",
+                    f"{ID_PREFIX}{backup.backup_id}",
+                    "--tag",
+                    f"{META_PREFIX}{encoded}",
+                    "--tag",
+                    MODE_UNPACKED,
+                    backup_id=backup.backup_id,
+                    expected_bytes=backup.size,
+                    cwd=stage_dir,
+                    on_progress=_restic_progress,
+                )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work_dir, True)
+    
+    async def _find_snapshots(self) -> list[tuple[str, AgentBackup, list[str]]]:
+        raw = await self._run("snapshots", "--json")
+        results: list[tuple[str, AgentBackup, list[str]]] = []
+        for snap in json.loads(raw or b"[]"):
+            tags: list[str] = snap.get("tags") or []
+            for tag in tags:
+                if tag.startswith(META_PREFIX):
+                    try:
+                        payload = base64.urlsafe_b64decode(tag[len(META_PREFIX) :])
+                        backup = AgentBackup.from_dict(json.loads(payload))
+                        snap_id = snap["id"]
+                    except (ValueError, TypeError, KeyError):
+                        break
+                    results.append((snap_id, backup, tags))
+                    break
+        return results
+    
+    async def async_list(self) -> list[AgentBackup]:
+        async with self._lock:
+            return [backup for _, backup, _ in await self._find_snapshots()]
+    
+    async def async_get(self, backup_id: str) -> tuple[str, AgentBackup, list[str]]:
+        async with self._lock:
+            for snap_id, backup, tags in await self._find_snapshots():
+                if backup.backup_id == backup_id:
+                    return snap_id, backup, tags
+        raise BackupNotFound(f"Backup {backup_id} not found")
+    
     async def async_download(self, backup_id: str) -> AsyncIterator[bytes]:
         snap_id, backup, tags = await self.async_get(backup_id)
         total_bytes = backup.size or 0
         bytes_read = 0
         last_log = 0.0
-        
+    
         def _log_download_progress(chunk_len: int) -> None:
             nonlocal bytes_read, last_log
             bytes_read += chunk_len
@@ -691,7 +795,7 @@ class ResticClient:
                     )
                 else:
                     _LOGGER.info("restic download %s: %d bytes", backup_id, bytes_read)
-        
+    
         if MODE_UNPACKED in tags:
             work_dir = Path(
                 await asyncio.to_thread(
@@ -708,7 +812,7 @@ class ResticClient:
                         backup_id=backup_id,
                         expected_bytes=total_bytes,
                     )
-        
+    
                 manifest_path = restored_dir / MANIFEST_FILE
                 unpacked_names: set[str] = set()
                 legacy_gzipped = False
@@ -723,7 +827,7 @@ class ResticClient:
                     }
                     legacy_gzipped = bool(manifest_data.get("gzipped_tar_members"))
                     await asyncio.to_thread(manifest_path.unlink, True)
-        
+    
                 backup_json = restored_dir / "backup.json"
                 if (unpacked_names or legacy_gzipped) and await asyncio.to_thread(
                     backup_json.exists
@@ -739,33 +843,50 @@ class ResticClient:
                         json.dumps(meta),
                         encoding="utf-8",
                     )
-        
-                def _pack_subdir(src_dir: Path, dst_tar: Path) -> None:
-                    with tarfile.open(dst_tar, "w:", bufsize=CHUNK_SIZE) as inner:
-                        for child in sorted(src_dir.iterdir()):
-                            inner.add(child, arcname=child.name)
-                    shutil.rmtree(src_dir, ignore_errors=True)
-        
+    
                 entries = await asyncio.to_thread(
                     lambda: sorted(restored_dir.iterdir())
                 )
                 for entry in entries:
                     if entry.is_dir() and entry.name in unpacked_names:
-                        send_path = restored_dir / f"{entry.name}.tar"
-                        await asyncio.to_thread(_pack_subdir, entry, send_path)
-                    elif entry.is_file():
-                        send_path = entry
-                    else:
+                        inner_size = await asyncio.to_thread(_measure_dir_tar, entry)
+                        dir_mtime = int(
+                            (await asyncio.to_thread(entry.stat)).st_mtime
+                        )
+                        header = _tar_bytes_header(
+                            f"{entry.name}.tar", inner_size, mtime=dir_mtime
+                        )
+                        _log_download_progress(len(header))
+                        yield header
+    
+                        tar_iter = _iter_dir_as_tar(entry)
+                        try:
+                            while (
+                                chunk := await asyncio.to_thread(next, tar_iter, None)
+                            ) is not None:
+                                _log_download_progress(len(chunk))
+                                yield chunk
+                        finally:
+                            await asyncio.to_thread(shutil.rmtree, entry, True)
+    
+                        rem = inner_size % 512
+                        if rem:
+                            pad = b"\x00" * (512 - rem)
+                            _log_download_progress(len(pad))
+                            yield pad
                         continue
-        
+    
+                    if not entry.is_file():
+                        continue
+    
                     header = await asyncio.to_thread(
-                        _tar_member_header, send_path, send_path.name
+                        _tar_member_header, entry, entry.name
                     )
                     _log_download_progress(len(header))
                     yield header
-        
+    
                     payload_bytes = 0
-                    handle = await asyncio.to_thread(send_path.open, "rb")
+                    handle = await asyncio.to_thread(entry.open, "rb")
                     try:
                         while chunk := await asyncio.to_thread(
                             handle.read, CHUNK_SIZE
@@ -775,21 +896,21 @@ class ResticClient:
                             yield chunk
                     finally:
                         await asyncio.to_thread(handle.close)
-                        await asyncio.to_thread(send_path.unlink, True)
-        
+                        await asyncio.to_thread(entry.unlink, True)
+    
                     rem = payload_bytes % 512
                     if rem:
                         pad = b"\x00" * (512 - rem)
                         _log_download_progress(len(pad))
                         yield pad
-        
+    
                 trailer = b"\x00" * 1024
                 _log_download_progress(len(trailer))
                 yield trailer
             finally:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
             return
-        
+    
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -804,7 +925,7 @@ class ResticClient:
             )
         except OSError as err:
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
-        
+    
         assert proc.stdout is not None
         assert proc.stderr is not None
         completed = False
@@ -819,7 +940,7 @@ class ResticClient:
             if not completed and proc.returncode is None:
                 proc.terminate()
                 await proc.wait()
-        
+    
         if proc.returncode != 0:
             raise BackupAgentError(
                 f"restic dump failed: {stderr.decode(errors='replace').strip()}"
@@ -839,8 +960,10 @@ class ResticClient:
                 raw_stats = await self._run("stats", "--mode", "raw-data", "--json")
                 stats = json.loads(raw_stats or b"{}")
             except (BackupAgentError, ValueError) as err:
-                _LOGGER.warning("Skipping raw-data stats for %s: %s", self._cache_dir, err)
-        
+                _LOGGER.warning(
+                    "Skipping raw-data stats for %s: %s", self._cache_dir, err
+                )
+    
             dates = [b.date for _, b, _ in snaps if b.date]
             return {
                 "snapshot_count": len(snaps),
