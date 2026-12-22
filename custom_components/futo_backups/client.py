@@ -230,7 +230,9 @@ class ResticClient:
             env["RESTIC_REST_PASSWORD"] = self._config["rest_password"]
         return env, extra_args
 
-    async def _run(self, *args: str, cwd: Path | None = None) -> bytes:
+    async def _run(
+        self, *args: str, cwd: Path | None = None, timeout: float = 180.0
+    ) -> bytes:
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -244,8 +246,18 @@ class ResticClient:
             )
         except OSError as err:
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
-
-        stdout, stderr = await proc.communicate()
+    
+        try:
+            async with asyncio.timeout(timeout):
+                stdout, stderr = await proc.communicate()
+        except TimeoutError as err:
+            if proc.returncode is None:
+                proc.terminate()
+                await proc.wait()
+            raise BackupAgentError(
+                f"restic {args[0]} timed out after {timeout:.0f}s"
+            ) from err
+    
         if proc.returncode != 0:
             raise BackupAgentError(
                 f"restic {args[0]} failed: {stderr.decode(errors='replace').strip()}"

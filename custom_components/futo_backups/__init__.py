@@ -52,7 +52,6 @@ async def async_setup_entry(
         update_method=_async_update_stats,
         update_interval=SCAN_INTERVAL,
     )
-    await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = FutoBackupsData(client=client, coordinator=coordinator)
 
@@ -77,6 +76,12 @@ async def async_setup_entry(
 
     entry.async_on_unload(_notify_listeners)
     _notify_listeners()
+
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_refresh(),
+        name=f"{DOMAIN}_{entry.entry_id}_initial_refresh",
+    )
     return True
 
 
