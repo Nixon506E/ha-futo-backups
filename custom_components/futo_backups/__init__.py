@@ -16,7 +16,7 @@ from .const import DOMAIN, SCAN_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.BACKUP, Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.SENSOR]
 
 
 @dataclass
@@ -57,7 +57,12 @@ async def async_setup_entry(
     entry.runtime_data = FutoBackupsData(client=client, coordinator=coordinator)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    async_notify_backup_agents_listeners(hass)
+
+    def _notify_listeners() -> None:
+        async_notify_backup_agents_listeners(hass)
+
+    entry.async_on_unload(_notify_listeners)
+    _notify_listeners()
     return True
 
 
@@ -72,9 +77,4 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: FutoBackupsConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    from .backup import async_notify_backup_agents_listeners
-
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        async_notify_backup_agents_listeners(hass)
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import suppress
 from typing import Any
 
 from homeassistant.components.backup import (
     AgentBackup,
     BackupAgent,
+    BackupNotFound,
     OnProgressCallback,
 )
 from homeassistant.core import HomeAssistant, callback
@@ -40,7 +42,8 @@ def async_register_backup_agents_listener(
 
     @callback
     def remove_listener() -> None:
-        listeners.remove(listener)
+        with suppress(ValueError):
+            listeners.remove(listener)
 
     return remove_listener
 
@@ -79,15 +82,24 @@ class FutoBackupAgent(BackupAgent):
         return await self._client.async_list()
 
     async def async_get_backup(self, backup_id: str, **kwargs: Any) -> AgentBackup:
-        _, backup, _ = await self._client.async_get(backup_id)
+        try:
+            _, backup, _ = await self._client.async_get(backup_id)
+        except (KeyError, ValueError) as err:
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
         return backup
 
     async def async_download_backup(
         self, backup_id: str, **kwargs: Any
     ) -> AsyncIterator[bytes]:
-        async for chunk in self._client.async_download(backup_id):
-            yield chunk
+        try:
+            async for chunk in self._client.async_download(backup_id):
+                yield chunk
+        except (KeyError, ValueError) as err:
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
 
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
-        await self._client.async_delete(backup_id)
+        try:
+            await self._client.async_delete(backup_id)
+        except (KeyError, ValueError) as err:
+            raise BackupNotFound(f"Backup {backup_id} not found") from err
         await self._coordinator.async_request_refresh()

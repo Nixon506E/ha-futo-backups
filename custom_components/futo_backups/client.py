@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Mapping
+from contextlib import suppress
 import gzip
 import json
 import os
@@ -130,15 +131,19 @@ class ResticClient:
 
     async def _run(self, *args: str, cwd: Path | None = None) -> bytes:
         env, base_args = self._build_env_and_args()
-        proc = await asyncio.create_subprocess_exec(
-            "restic",
-            *base_args,
-            *args,
-            cwd=str(cwd) if cwd is not None else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "restic",
+                *base_args,
+                *args,
+                cwd=str(cwd) if cwd is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as err:
+            raise BackupAgentError(f"Failed to execute restic: {err}") from err
+
         stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
             raise BackupAgentError(
@@ -220,35 +225,48 @@ class ResticClient:
     ) -> None:
         env, base_args = self._build_env_and_args()
         async with self._lock:
-            proc = await asyncio.create_subprocess_exec(
-                "restic",
-                *base_args,
-                "backup",
-                "--stdin",
-                "--stdin-filename",
-                f"{backup.backup_id}.tar",
-                "--tag",
-                f"{ID_PREFIX}{backup.backup_id}",
-                "--tag",
-                f"{META_PREFIX}{encoded_meta}",
-                "--tag",
-                MODE_RAW,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "restic",
+                    *base_args,
+                    "backup",
+                    "--stdin",
+                    "--stdin-filename",
+                    f"{backup.backup_id}.tar",
+                    "--tag",
+                    f"{ID_PREFIX}{backup.backup_id}",
+                    "--tag",
+                    f"{META_PREFIX}{encoded_meta}",
+                    "--tag",
+                    MODE_RAW,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+            except OSError as err:
+                raise BackupAgentError(f"Failed to execute restic: {err}") from err
+
             assert proc.stdin is not None
             bytes_sent = 0
+            stream_failed = False
             try:
                 async for chunk in stream:
                     proc.stdin.write(chunk)
                     await proc.stdin.drain()
                     bytes_sent += len(chunk)
                     on_progress(bytes_uploaded=bytes_sent)
+            except BaseException:
+                stream_failed = True
+                if proc.returncode is None:
+                    proc.terminate()
+                raise
             finally:
-                proc.stdin.close()
-                await proc.stdin.wait_closed()
+                with suppress(OSError):
+                    proc.stdin.close()
+                    await proc.stdin.wait_closed()
+                if stream_failed:
+                    await proc.communicate()
 
             _, stderr = await proc.communicate()
             if proc.returncode != 0:
@@ -263,17 +281,20 @@ class ResticClient:
             tags: list[str] = snap.get("tags") or []
             for tag in tags:
                 if tag.startswith(META_PREFIX):
-                    payload = base64.urlsafe_b64decode(tag[len(META_PREFIX) :])
-                    results.append(
-                        (snap["id"], AgentBackup.from_dict(json.loads(payload)), tags)
-                    )
+                    try:
+                        payload = base64.urlsafe_b64decode(tag[len(META_PREFIX) :])
+                        backup = AgentBackup.from_dict(json.loads(payload))
+                        snap_id = snap["id"]
+                    except (ValueError, TypeError, KeyError):
+                        break
+                    results.append((snap_id, backup, tags))
                     break
         return results
-
+    
     async def async_list(self) -> list[AgentBackup]:
         async with self._lock:
             return [backup for _, backup, _ in await self._find_snapshots()]
-
+    
     async def async_get(self, backup_id: str) -> tuple[str, AgentBackup, list[str]]:
         async with self._lock:
             for snap_id, backup, tags in await self._find_snapshots():
@@ -305,22 +326,28 @@ class ResticClient:
             return
     
         env, base_args = self._build_env_and_args()
-        proc = await asyncio.create_subprocess_exec(
-            "restic",
-            *base_args,
-            "dump",
-            snap_id,
-            f"/{backup_id}.tar",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "restic",
+                *base_args,
+                "dump",
+                snap_id,
+                f"/{backup_id}.tar",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as err:
+            raise BackupAgentError(f"Failed to execute restic: {err}") from err
+    
         assert proc.stdout is not None
+        assert proc.stderr is not None
         completed = False
         try:
             while chunk := await proc.stdout.read(CHUNK_SIZE):
                 yield chunk
-            _, stderr = await proc.communicate()
+            stderr = await proc.stderr.read()
+            await proc.wait()
             completed = True
         finally:
             if not completed and proc.returncode is None:

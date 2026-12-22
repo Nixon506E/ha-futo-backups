@@ -45,19 +45,26 @@ class FutoBackupsConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
+            cleaned = {
+                **user_input,
+                CONF_PROXY_URL: user_input[CONF_PROXY_URL].strip(),
+                CONF_REPOSITORY_ID: user_input[CONF_REPOSITORY_ID].strip(),
+                CONF_SESSION_TOKEN: user_input[CONF_SESSION_TOKEN].strip(),
+            }
+            await self.async_set_unique_id(cleaned[CONF_REPOSITORY_ID])
+            self._abort_if_unique_id_configured()
+
             client = await ResticClient.async_from_mapping(
-                self.hass, user_input, PROBE_CACHE_SUBDIR
+                self.hass, cleaned, PROBE_CACHE_SUBDIR
             )
             try:
                 await client.async_verify_or_init()
             except BackupAgentError:
                 errors["base"] = "cannot_connect"
             else:
-                await self.async_set_unique_id(user_input[CONF_REPOSITORY_ID])
-                self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=f"FUTO Backups ({user_input[CONF_REPOSITORY_ID]})",
-                    data=user_input,
+                    title=f"FUTO Backups ({cleaned[CONF_REPOSITORY_ID]})",
+                    data=cleaned,
                 )
 
         return self.async_show_form(
@@ -82,7 +89,10 @@ class FutoBackupsOptionsFlow(OptionsFlow):
         current = {**self.config_entry.data, **self.config_entry.options}
 
         if user_input is not None:
-            candidate = {**current, **user_input}
+            cleaned = {
+                CONF_SESSION_TOKEN: user_input[CONF_SESSION_TOKEN].strip(),
+            }
+            candidate = {**current, **cleaned}
             client = await ResticClient.async_from_mapping(
                 self.hass, candidate, PROBE_CACHE_SUBDIR
             )
@@ -91,7 +101,7 @@ class FutoBackupsOptionsFlow(OptionsFlow):
             except BackupAgentError:
                 errors["base"] = "cannot_connect"
             else:
-                return self.async_create_entry(title="", data=user_input)
+                return self.async_create_entry(title="", data=cleaned)
 
         return self.async_show_form(
             step_id="init",

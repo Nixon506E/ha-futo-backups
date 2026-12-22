@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -25,6 +26,15 @@ from . import FutoBackupsConfigEntry
 from .const import DOMAIN
 
 
+def _parse_last_backup(value: Any) -> datetime | None:
+    """Return a datetime from either an ISO-8601 string or datetime object."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return dt_util.parse_datetime(value)
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class FutoSensorDescription(SensorEntityDescription):
     value_fn: Callable[[dict[str, Any]], Any]
@@ -36,7 +46,7 @@ SENSORS: tuple[FutoSensorDescription, ...] = (
         name="Snapshots",
         icon="mdi:backup-restore",
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d["snapshot_count"],
+        value_fn=lambda d: d.get("snapshot_count"),
     ),
     FutoSensorDescription(
         key="stored_size",
@@ -46,7 +56,7 @@ SENSORS: tuple[FutoSensorDescription, ...] = (
         suggested_unit_of_measurement=UnitOfInformation.GIBIBYTES,
         suggested_display_precision=2,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d["stored_bytes"],
+        value_fn=lambda d: d.get("stored_bytes"),
     ),
     FutoSensorDescription(
         key="logical_size",
@@ -56,22 +66,20 @@ SENSORS: tuple[FutoSensorDescription, ...] = (
         suggested_unit_of_measurement=UnitOfInformation.GIBIBYTES,
         suggested_display_precision=2,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d["logical_bytes"],
+        value_fn=lambda d: d.get("logical_bytes"),
     ),
     FutoSensorDescription(
         key="blob_count",
         name="Repository blobs",
         icon="mdi:database",
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda d: d["blob_count"],
+        value_fn=lambda d: d.get("blob_count"),
     ),
     FutoSensorDescription(
         key="last_backup",
         name="Last backup",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value_fn=lambda d: (
-            dt_util.parse_datetime(d["last_backup"]) if d["last_backup"] else None
-        ),
+        value_fn=lambda d: _parse_last_backup(d.get("last_backup")),
     ),
 )
 
@@ -114,4 +122,6 @@ class FutoBackupsSensor(
 
     @property
     def native_value(self) -> Any:
+        if not self.coordinator.data:
+            return None
         return self.entity_description.value_fn(self.coordinator.data)
