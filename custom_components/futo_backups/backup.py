@@ -92,10 +92,18 @@ class FutoBackupAgent(BackupAgent):
         self, backup_id: str, **kwargs: Any
     ) -> AsyncIterator[bytes]:
         try:
-            async for chunk in self._client.async_download(backup_id):
-                yield chunk
+            await self._client.async_get(backup_id)
         except (KeyError, ValueError) as err:
             raise BackupNotFound(f"Backup {backup_id} not found") from err
+    
+        async def _stream() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in self._client.async_download(backup_id):
+                    yield chunk
+            except (KeyError, ValueError) as err:
+                raise BackupNotFound(f"Backup {backup_id} not found") from err
+    
+        return _stream()
 
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
         try:
