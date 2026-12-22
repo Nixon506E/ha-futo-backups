@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bz2
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import tarfile
 import tempfile
@@ -21,6 +24,7 @@ from homeassistant.components.backup import (
     OnProgressCallback,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     CACHE_DIR_NAME,
@@ -35,6 +39,86 @@ from .const import (
     MODE_RAW,
     MODE_UNPACKED,
 )
+
+RESTIC_VERSION = "0.20.0"
+_ARCH_MAP = {
+    "x86_64": "amd64",
+    "amd64": "amd64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "armv7l": "arm",
+    "armv6l": "arm",
+    "i386": "386",
+    "i686": "386",
+}
+_INSTALL_LOCK = asyncio.Lock()
+
+
+def _install_restic_bytes(dest: Path, archive_bytes: bytes, expected_sha256: str) -> str:
+    """Verify SHA-256, decompress bz2 archive, and atomically install binary."""
+    actual = hashlib.sha256(archive_bytes).hexdigest()
+    if actual.lower() != expected_sha256.lower():
+        raise BackupAgentError(
+            f"restic checksum mismatch: expected {expected_sha256}, got {actual}"
+        )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(".tmp")
+    tmp_path.write_bytes(bz2.decompress(archive_bytes))
+    os.chmod(tmp_path, 0o755)
+    tmp_path.replace(dest)
+    return str(dest)
+
+
+async def async_ensure_restic_binary(hass: HomeAssistant) -> str:
+    """Return path to restic, downloading the pinned release if missing."""
+    if found := shutil.which("restic"):
+        return found
+
+    dest = Path(hass.config.path(".storage", CACHE_DIR_NAME, "bin", "restic"))
+    if dest.is_file() and os.access(dest, os.X_OK):
+        return str(dest)
+
+    async with _INSTALL_LOCK:
+        if dest.is_file() and os.access(dest, os.X_OK):
+            return str(dest)
+
+        arch = _ARCH_MAP.get(platform.machine().lower())
+        if not arch:
+            raise BackupAgentError(f"Unsupported CPU architecture: {platform.machine()}")
+
+        asset = f"restic_{RESTIC_VERSION}_linux_{arch}.bz2"
+        base_url = (
+            f"https://github.com/restic/restic/releases/download/v{RESTIC_VERSION}"
+        )
+        session = async_get_clientsession(hass)
+
+        try:
+            async with session.get(f"{base_url}/SHA256SUMS") as resp:
+                resp.raise_for_status()
+                sums_text = await resp.text()
+            expected = next(
+                (
+                    line.split()[0]
+                    for line in sums_text.splitlines()
+                    if len(line.split()) >= 2 and line.split()[1].lstrip("*") == asset
+                ),
+                None,
+            )
+            if not expected:
+                raise BackupAgentError(f"No SHA256 entry found for {asset}")
+
+            async with session.get(f"{base_url}/{asset}") as resp:
+                resp.raise_for_status()
+                archive_bytes = await resp.read()
+        except Exception as err:
+            raise BackupAgentError(
+                f"Failed to download restic {RESTIC_VERSION}: {err}"
+            ) from err
+
+        return await hass.async_add_executor_job(
+            _install_restic_bytes, dest, archive_bytes, expected
+        )
 
 
 def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
@@ -87,9 +171,10 @@ def _ensure_dir(path: Path) -> str:
 class ResticClient:
     """Async wrapper around the restic CLI for FUTO Backups restic-proxy."""
 
-    def __init__(self, config: dict[str, Any], cache_dir: str) -> None:
+    def __init__(self, config: dict[str, Any], cache_dir: str, binary: str) -> None:
         self._config = config
         self._cache_dir = cache_dir
+        self._binary = binary
         self._lock = asyncio.Lock()
 
     @classmethod
@@ -100,6 +185,7 @@ class ResticClient:
         cache_subdir: str,
     ) -> ResticClient:
         """Build a ResticClient from config entry or flow data."""
+        binary = await async_ensure_restic_binary(hass)
         proxy_url = data[CONF_PROXY_URL].rstrip("/")
         repo_url = proxy_url if proxy_url.startswith("rest:") else f"rest:{proxy_url}"
         cache_path = Path(hass.config.path(".storage", CACHE_DIR_NAME, cache_subdir))
@@ -113,6 +199,7 @@ class ResticClient:
                 "password": data[CONF_RESTIC_PASSWORD],
             },
             cache_dir=cache_dir,
+            binary=binary,
         )
 
     def _build_env_and_args(self) -> tuple[dict[str, str], list[str]]:
@@ -133,7 +220,7 @@ class ResticClient:
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
-                "restic",
+                self._binary,
                 *base_args,
                 *args,
                 cwd=str(cwd) if cwd is not None else None,
@@ -167,55 +254,6 @@ class ResticClient:
                     return
                 raise
 
-    async def async_upload(
-        self,
-        backup: AgentBackup,
-        stream: AsyncIterator[bytes],
-        on_progress: OnProgressCallback,
-    ) -> None:
-        """Upload unpacked inner tars when unencrypted, or raw stream if encrypted."""
-        encoded = base64.urlsafe_b64encode(
-            json.dumps(backup.as_dict()).encode("utf-8")
-        ).decode("ascii")
-
-        if backup.protected:
-            await self._async_upload_raw(backup, encoded, stream, on_progress)
-            return
-
-        work_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="futo_ha_up_"))
-        try:
-            outer_tar = work_dir / f"{backup.backup_id}.tar"
-            stage_dir = work_dir / "stage"
-            await asyncio.to_thread(stage_dir.mkdir)
-
-            bytes_sent = 0
-            handle = await asyncio.to_thread(outer_tar.open, "wb")
-            try:
-                async for chunk in stream:
-                    await asyncio.to_thread(handle.write, chunk)
-                    bytes_sent += len(chunk)
-                    on_progress(bytes_uploaded=bytes_sent)
-            finally:
-                await asyncio.to_thread(handle.close)
-
-            await asyncio.to_thread(_unpack_outer_tar, outer_tar, stage_dir)
-            await asyncio.to_thread(outer_tar.unlink, True)
-
-            async with self._lock:
-                await self._run(
-                    "backup",
-                    ".",
-                    "--tag",
-                    f"{ID_PREFIX}{backup.backup_id}",
-                    "--tag",
-                    f"{META_PREFIX}{encoded}",
-                    "--tag",
-                    MODE_UNPACKED,
-                    cwd=stage_dir,
-                )
-        finally:
-            await asyncio.to_thread(shutil.rmtree, work_dir, True)
-
     async def _async_upload_raw(
         self,
         backup: AgentBackup,
@@ -227,7 +265,7 @@ class ResticClient:
         async with self._lock:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "restic",
+                    self._binary,
                     *base_args,
                     "backup",
                     "--stdin",
@@ -246,7 +284,7 @@ class ResticClient:
                 )
             except OSError as err:
                 raise BackupAgentError(f"Failed to execute restic: {err}") from err
-
+    
             assert proc.stdin is not None
             bytes_sent = 0
             stream_failed = False
@@ -267,13 +305,13 @@ class ResticClient:
                     await proc.stdin.wait_closed()
                 if stream_failed:
                     await proc.communicate()
-
+    
             _, stderr = await proc.communicate()
             if proc.returncode != 0:
                 raise BackupAgentError(
                     f"restic upload failed: {stderr.decode(errors='replace').strip()}"
                 )
-
+    
     async def _find_snapshots(self) -> list[tuple[str, AgentBackup, list[str]]]:
         raw = await self._run("snapshots", "--json")
         results: list[tuple[str, AgentBackup, list[str]]] = []
@@ -328,7 +366,7 @@ class ResticClient:
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
-                "restic",
+                self._binary,
                 *base_args,
                 "dump",
                 snap_id,
