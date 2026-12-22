@@ -688,9 +688,21 @@ class ResticClient:
             stage_dir = work_dir / "stage"
             await asyncio.to_thread(stage_dir.mkdir)
     
+            has_existing = False
+            async with self._lock:
+                try:
+                    has_existing = bool(await self._find_snapshots())
+                except BackupAgentError:
+                    pass
+    
+            if has_existing:
+                transfer_weight, unpack_weight = 0.60, 0.20
+            else:
+                transfer_weight, unpack_weight = 0.25, 0.15
+    
             total = backup.size or 0
-            stage_end = int(total * 0.10)
-            unpack_span = int(total * 0.10)
+            stage_end = int(total * transfer_weight)
+            unpack_span = int(total * unpack_weight)
             upload_start = stage_end + unpack_span
             upload_span = max(total - upload_start, 0)
     
