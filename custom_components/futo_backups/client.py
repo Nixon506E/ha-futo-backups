@@ -157,7 +157,9 @@ def _repack_outer_tar(restored_dir: Path, out_tar: Path) -> None:
         plain_path = restored_dir / plain_name
         if plain_path.exists():
             gz_path = restored_dir / f"{plain_name}.gz"
-            with plain_path.open("rb") as src, gzip.open(gz_path, "wb") as dst:
+            with plain_path.open("rb") as src, gzip.open(
+                gz_path, "wb", compresslevel=1
+            ) as dst:
                 shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
             plain_path.unlink()
 
