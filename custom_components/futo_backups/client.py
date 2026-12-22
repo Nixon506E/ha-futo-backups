@@ -8,12 +8,14 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -125,16 +127,33 @@ async def async_ensure_restic_binary(hass: HomeAssistant) -> str:
         )
 
 
+def _decompress_member_fast(gz_path: Path, plain_path: Path) -> None:
+    """Decompress one .tar.gz using native pigz/gzip -dc when available."""
+    decompressor = shutil.which("pigz") or shutil.which("gzip")
+    if decompressor:
+        with plain_path.open("wb") as out_f:
+            subprocess.run(
+                [decompressor, "-d", "-c", str(gz_path)],
+                stdout=out_f,
+                check=True,
+            )
+        return
+
+    with gzip.open(gz_path, "rb") as src, plain_path.open("wb") as dst:
+        shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
+
+
 def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
     """Extract outer .tar and gunzip inner *.tar.gz files for deduplication."""
     gzipped_members: list[str] = []
-    with tarfile.open(outer_tar, "r:") as outer:
+    with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
         outer.extractall(stage_dir, filter="data")
+
+    outer_tar.unlink(missing_ok=True)
 
     for gz_path in sorted(stage_dir.glob("*.tar.gz")):
         plain_path = gz_path.with_suffix("")
-        with gzip.open(gz_path, "rb") as src, plain_path.open("wb") as dst:
-            shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
+        _decompress_member_fast(gz_path, plain_path)
         gz_path.unlink()
         gzipped_members.append(plain_path.name)
 
@@ -144,28 +163,36 @@ def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
     )
 
 
-def _repack_outer_tar(restored_dir: Path, out_tar: Path) -> None:
-    """Re-gzip previously decompressed inner tars and rebuild the outer .tar."""
-    manifest_path = restored_dir / MANIFEST_FILE
-    gzipped_names: set[str] = set()
-    if manifest_path.exists():
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        gzipped_names = set(data.get("gzipped_tar_members", []))
-        manifest_path.unlink()
+def _tar_member_header(path: Path, arcname: str) -> bytes:
+    """Build a POSIX tar header for a single regular file."""
+    stat_res = path.stat()
+    info = tarfile.TarInfo(name=arcname)
+    info.size = stat_res.st_size
+    info.mtime = int(stat_res.st_mtime)
+    info.mode = 0o644
+    info.type = tarfile.REGTYPE
+    return info.tobuf(tarfile.PAX_FORMAT)
 
-    for plain_name in sorted(gzipped_names):
-        plain_path = restored_dir / plain_name
-        if plain_path.exists():
-            gz_path = restored_dir / f"{plain_name}.gz"
-            with plain_path.open("rb") as src, gzip.open(
-                gz_path, "wb", compresslevel=1
-            ) as dst:
-                shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
-            plain_path.unlink()
 
-    with tarfile.open(out_tar, "w:") as outer:
-        for item in sorted(restored_dir.iterdir()):
-            outer.add(item, arcname=item.name)
+def _compress_member_fast(plain_path: Path, gz_path: Path) -> None:
+    """Compress one inner tar using native pigz/gzip -1 when available."""
+    compressor = shutil.which("pigz") or shutil.which("gzip")
+    if compressor:
+        import subprocess
+    
+        with gz_path.open("wb") as out_f:
+            subprocess.run(
+                [compressor, "-1", "-c", str(plain_path)],
+                stdout=out_f,
+                check=True,
+            )
+        return
+    
+    with plain_path.open("rb") as src, gz_path.open("wb") as raw_out:
+        with gzip.GzipFile(
+            filename="", mode="wb", compresslevel=1, fileobj=raw_out, mtime=0
+        ) as dst:
+            shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
 
 
 def _ensure_dir(path: Path) -> str:
@@ -651,7 +678,6 @@ class ResticClient:
             try:
                 restored_dir = work_dir / "restored"
                 await asyncio.to_thread(restored_dir.mkdir)
-                out_tar = work_dir / f"{backup_id}.tar"
                 async with self._lock:
                     await self._run_restore_with_logs(
                         snap_id,
@@ -659,14 +685,61 @@ class ResticClient:
                         backup_id=backup_id,
                         expected_bytes=total_bytes,
                     )
-                await asyncio.to_thread(_repack_outer_tar, restored_dir, out_tar)
-                handle = await asyncio.to_thread(out_tar.open, "rb")
-                try:
-                    while chunk := await asyncio.to_thread(handle.read, CHUNK_SIZE):
-                        _log_download_progress(len(chunk))
-                        yield chunk
-                finally:
-                    await asyncio.to_thread(handle.close)
+            
+                manifest_path = restored_dir / MANIFEST_FILE
+                gzipped_names: set[str] = set()
+                if await asyncio.to_thread(manifest_path.exists):
+                    manifest_raw = await asyncio.to_thread(
+                        manifest_path.read_text, encoding="utf-8"
+                    )
+                    gzipped_names = set(
+                        json.loads(manifest_raw).get("gzipped_tar_members", [])
+                    )
+                    await asyncio.to_thread(manifest_path.unlink, True)
+            
+                items = await asyncio.to_thread(
+                    lambda: sorted(p for p in restored_dir.iterdir() if p.is_file())
+                )
+                for item in items:
+                    if item.name in gzipped_names:
+                        send_path = restored_dir / f"{item.name}.gz"
+                        arcname = send_path.name
+                        await asyncio.to_thread(
+                            _compress_member_fast, item, send_path
+                        )
+                        await asyncio.to_thread(item.unlink, True)
+                    else:
+                        send_path = item
+                        arcname = item.name
+            
+                    header = await asyncio.to_thread(
+                        _tar_member_header, send_path, arcname
+                    )
+                    _log_download_progress(len(header))
+                    yield header
+            
+                    payload_bytes = 0
+                    handle = await asyncio.to_thread(send_path.open, "rb")
+                    try:
+                        while chunk := await asyncio.to_thread(
+                            handle.read, CHUNK_SIZE
+                        ):
+                            payload_bytes += len(chunk)
+                            _log_download_progress(len(chunk))
+                            yield chunk
+                    finally:
+                        await asyncio.to_thread(handle.close)
+                        await asyncio.to_thread(send_path.unlink, True)
+            
+                    rem = payload_bytes % 512
+                    if rem:
+                        pad = b"\x00" * (512 - rem)
+                        _log_download_progress(len(pad))
+                        yield pad
+            
+                trailer = b"\x00" * 1024
+                _log_download_progress(len(trailer))
+                yield trailer
             finally:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
             return
