@@ -126,20 +126,51 @@ async def async_ensure_restic_binary(hass: HomeAssistant) -> str:
         )
 
 
-def _decompress_member_fast(gz_path: Path, plain_path: Path) -> None:
-    """Decompress one .tar.gz using native pigz/gzip -dc when available."""
+def _decompress_member_fast(
+    gz_path: Path,
+    plain_path: Path,
+    on_input_bytes: Callable[[int], None] | None = None,
+) -> None:
+    """Decompress one .tar.gz using native pigz/gzip with live input byte progress."""
     decompressor = shutil.which("pigz") or shutil.which("gzip")
     if decompressor:
-        with plain_path.open("wb") as out_f:
-            subprocess.run(
-                [decompressor, "-d", "-c", str(gz_path)],
-                stdout=out_f,
-                check=True,
+        with gz_path.open("rb") as src, plain_path.open("wb") as dst:
+            proc = subprocess.Popen(
+                [decompressor, "-d", "-c"],
+                stdin=subprocess.PIPE,
+                stdout=dst,
+                stderr=subprocess.PIPE,
             )
+            assert proc.stdin is not None
+            assert proc.stderr is not None
+            sent = 0
+            try:
+                while chunk := src.read(CHUNK_SIZE):
+                    proc.stdin.write(chunk)
+                    sent += len(chunk)
+                    if on_input_bytes is not None:
+                        on_input_bytes(sent)
+            except BrokenPipeError:
+                pass
+            finally:
+                with suppress(OSError):
+                    proc.stdin.close()
+                stderr = proc.stderr.read()
+                proc.stderr.close()
+                rc = proc.wait()
+            if rc != 0:
+                raise BackupAgentError(
+                    f"{Path(decompressor).name} failed: "
+                    f"{stderr.decode(errors='replace').strip()}"
+                )
         return
 
     with gzip.open(gz_path, "rb") as src, plain_path.open("wb") as dst:
-        shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
+        while chunk := src.read(CHUNK_SIZE):
+            dst.write(chunk)
+            if on_input_bytes is not None and src.myfileobj is not None:
+                on_input_bytes(src.myfileobj.tell())
+
 
 
 def _is_gzip_file(path: Path) -> bool:
@@ -187,7 +218,13 @@ def _unpack_outer_tar(
         weight = archive_path.stat().st_size
         if gzipped:
             plain_tar = stage_dir / f"{stem}.tar"
-            _decompress_member_fast(archive_path, plain_tar)
+            _decompress_member_fast(
+                archive_path,
+                plain_tar,
+                lambda pos, base=done_archive_bytes, w=weight: _emit(
+                    base + (w * 0.35) * min(1.0, pos / max(w, 1))
+                ),
+            )
             archive_path.unlink()
             extract_base = done_archive_bytes + weight * 0.35
             extract_span = weight * 0.65
