@@ -777,7 +777,7 @@ class ResticClient:
         total_bytes = backup.size or 0
         bytes_read = 0
         last_log = 0.0
-    
+        
         def _log_download_progress(chunk_len: int) -> None:
             nonlocal bytes_read, last_log
             bytes_read += chunk_len
@@ -795,7 +795,7 @@ class ResticClient:
                     )
                 else:
                     _LOGGER.info("restic download %s: %d bytes", backup_id, bytes_read)
-    
+        
         if MODE_UNPACKED in tags:
             work_dir = Path(
                 await asyncio.to_thread(
@@ -812,7 +812,7 @@ class ResticClient:
                         backup_id=backup_id,
                         expected_bytes=total_bytes,
                     )
-    
+        
                 manifest_path = restored_dir / MANIFEST_FILE
                 unpacked_names: set[str] = set()
                 legacy_gzipped = False
@@ -827,7 +827,7 @@ class ResticClient:
                     }
                     legacy_gzipped = bool(manifest_data.get("gzipped_tar_members"))
                     await asyncio.to_thread(manifest_path.unlink, True)
-    
+        
                 backup_json = restored_dir / "backup.json"
                 if (unpacked_names or legacy_gzipped) and await asyncio.to_thread(
                     backup_json.exists
@@ -843,7 +843,7 @@ class ResticClient:
                         json.dumps(meta),
                         encoding="utf-8",
                     )
-    
+        
                 entries = await asyncio.to_thread(
                     lambda: sorted(restored_dir.iterdir())
                 )
@@ -858,33 +858,54 @@ class ResticClient:
                         )
                         _log_download_progress(len(header))
                         yield header
-    
-                        tar_iter = _iter_dir_as_tar(entry)
+        
+                        loop = asyncio.get_running_loop()
+                        queue: asyncio.Queue[bytes | BaseException | None] = (
+                            asyncio.Queue(maxsize=16)
+                        )
+        
+                        def _produce(src_dir: Path = entry) -> None:
+                            try:
+                                for piece in _iter_dir_as_tar(src_dir):
+                                    asyncio.run_coroutine_threadsafe(
+                                        queue.put(piece), loop
+                                    ).result()
+                            except BaseException as err:
+                                asyncio.run_coroutine_threadsafe(
+                                    queue.put(err), loop
+                                ).result()
+                            finally:
+                                asyncio.run_coroutine_threadsafe(
+                                    queue.put(None), loop
+                                ).result()
+        
+                        producer = asyncio.create_task(asyncio.to_thread(_produce))
                         try:
-                            while (
-                                chunk := await asyncio.to_thread(next, tar_iter, None)
-                            ) is not None:
-                                _log_download_progress(len(chunk))
-                                yield chunk
+                            while (item := await queue.get()) is not None:
+                                if isinstance(item, BaseException):
+                                    raise item
+                                _log_download_progress(len(item))
+                                yield item
                         finally:
+                            await producer
                             await asyncio.to_thread(shutil.rmtree, entry, True)
-    
+        
                         rem = inner_size % 512
                         if rem:
                             pad = b"\x00" * (512 - rem)
                             _log_download_progress(len(pad))
                             yield pad
                         continue
-    
+        
                     if not entry.is_file():
                         continue
-    
+        
                     header = await asyncio.to_thread(
                         _tar_member_header, entry, entry.name
                     )
                     _log_download_progress(len(header))
                     yield header
-    
+        
                     payload_bytes = 0
                     handle = await asyncio.to_thread(entry.open, "rb")
                     try:
@@ -897,20 +918,20 @@ class ResticClient:
                     finally:
                         await asyncio.to_thread(handle.close)
                         await asyncio.to_thread(entry.unlink, True)
-    
+        
                     rem = payload_bytes % 512
                     if rem:
                         pad = b"\x00" * (512 - rem)
                         _log_download_progress(len(pad))
                         yield pad
-    
+        
                 trailer = b"\x00" * 1024
                 _log_download_progress(len(trailer))
                 yield trailer
             finally:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
             return
-    
+        
         env, base_args = self._build_env_and_args()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -925,7 +946,7 @@ class ResticClient:
             )
         except OSError as err:
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
-    
+        
         assert proc.stdout is not None
         assert proc.stderr is not None
         completed = False
@@ -940,7 +961,7 @@ class ResticClient:
             if not completed and proc.returncode is None:
                 proc.terminate()
                 await proc.wait()
-    
+        
         if proc.returncode != 0:
             raise BackupAgentError(
                 f"restic dump failed: {stderr.decode(errors='replace').strip()}"
