@@ -9,12 +9,14 @@ from contextlib import suppress
 import gzip
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import platform
 import shutil
 import tarfile
 import tempfile
+import time
 from typing import Any
 
 from homeassistant.components.backup import (
@@ -39,6 +41,8 @@ from .const import (
     MODE_RAW,
     MODE_UNPACKED,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 RESTIC_VERSION = "0.20.0"
 _ARCH_MAP = {
@@ -89,7 +93,7 @@ async def async_ensure_restic_binary(hass: HomeAssistant) -> str:
 
         asset = f"restic_{RESTIC_VERSION}_linux_{arch}.bz2"
         base_url = (
-            f"https://github.com/restic/restic/releases/download/v{RESTIC_VERSION}"
+            f"https://github.com{RESTIC_VERSION}"
         )
         session = async_get_clientsession(hass)
 
@@ -169,7 +173,7 @@ def _ensure_dir(path: Path) -> str:
 
 
 class ResticClient:
-    """Async wrapper around the restic CLI for FUTO Backups restic-proxy."""
+    """Async wrapper around the restic CLI for FUTO Backups restic endpoints."""
 
     def __init__(self, config: dict[str, Any], cache_dir: str, binary: str) -> None:
         self._config = config
@@ -238,6 +242,131 @@ class ResticClient:
             )
         return stdout
 
+    async def _run_backup_with_logs(
+        self,
+        *backup_args: str,
+        backup_id: str,
+        expected_bytes: int = 0,
+        cwd: Path | None = None,
+        on_progress: OnProgressCallback | None = None,
+        stdin_stream: AsyncIterator[bytes] | None = None,
+    ) -> None:
+        """Run `restic backup --json` and emit throttled progress logs."""
+        env, base_args = self._build_env_and_args()
+        cmd = [self._binary, *base_args, "backup", "--json", *backup_args]
+        _LOGGER.info("Starting restic backup for %s", backup_id)
+    
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(cwd) if cwd is not None else None,
+                stdin=asyncio.subprocess.PIPE if stdin_stream is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as err:
+            raise BackupAgentError(f"Failed to execute restic: {err}") from err
+    
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+    
+        stderr_chunks: list[bytes] = []
+        bytes_sent = 0
+    
+        async def _drain_stderr() -> None:
+            while chunk := await proc.stderr.read(4096):
+                stderr_chunks.append(chunk)
+    
+        async def _read_json_events() -> None:
+            last_log = 0.0
+            while raw_line := await proc.stdout.readline():
+                line = raw_line.decode(errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    _LOGGER.debug("restic [%s]: %s", backup_id, line)
+                    continue
+    
+                msg_type = event.get("message_type")
+                if msg_type == "status":
+                    reported_done = int(event.get("bytes_done", 0))
+                    bytes_done = (
+                        bytes_sent
+                        if stdin_stream is not None and not reported_done
+                        else reported_done
+                    )
+                    total_bytes = int(event.get("total_bytes", 0)) or expected_bytes
+                    if on_progress is not None and stdin_stream is None and bytes_done:
+                        on_progress(bytes_uploaded=bytes_done)
+    
+                    now = time.monotonic()
+                    if now - last_log >= 10.0:
+                        last_log = now
+                        if total_bytes > 0:
+                            pct = min(100.0, (bytes_done / total_bytes) * 100.0)
+                        else:
+                            pct = float(event.get("percent_done", 0.0)) * 100.0
+                        _LOGGER.info(
+                            "restic backup %s: %.1f%% (%d / %d bytes, %d files)",
+                            backup_id,
+                            pct,
+                            bytes_done,
+                            total_bytes,
+                            event.get("files_done", 0),
+                        )
+                elif msg_type == "summary":
+                    _LOGGER.info(
+                        "restic backup %s finished: snapshot=%s added=%d bytes processed=%d bytes in %.1fs",
+                        backup_id,
+                        event.get("snapshot_id", "")[:8],
+                        event.get("data_added", 0),
+                        event.get("total_bytes_processed", 0),
+                        event.get("total_duration", 0.0),
+                    )
+                elif msg_type == "error":
+                    _LOGGER.warning(
+                        "restic backup %s warning on %s: %s",
+                        backup_id,
+                        event.get("item", ""),
+                        event.get("error", {}).get("message", line),
+                    )
+    
+        stderr_task = asyncio.create_task(_drain_stderr())
+        stdout_task = asyncio.create_task(_read_json_events())
+    
+        try:
+            if stdin_stream is not None:
+                assert proc.stdin is not None
+                try:
+                    async for chunk in stdin_stream:
+                        proc.stdin.write(chunk)
+                        await proc.stdin.drain()
+                        bytes_sent += len(chunk)
+                        if on_progress is not None:
+                            on_progress(bytes_uploaded=bytes_sent)
+                finally:
+                    with suppress(OSError):
+                        proc.stdin.close()
+                        await proc.stdin.wait_closed()
+    
+            await asyncio.gather(stdout_task, stderr_task)
+            await proc.wait()
+        except BaseException:
+            if proc.returncode is None:
+                proc.terminate()
+            stdout_task.cancel()
+            stderr_task.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await proc.wait()
+            raise
+    
+        if proc.returncode != 0:
+            err_text = b"".join(stderr_chunks).decode(errors="replace").strip()
+            raise BackupAgentError(f"restic backup failed: {err_text}")
+    
     async def async_verify_or_init(self) -> None:
         """Verify repository access, initializing only when no repo exists yet."""
         async with self._lock:
@@ -253,64 +382,72 @@ class ResticClient:
                     await self._run("init")
                     return
                 raise
-
-    async def _async_upload_raw(
+    
+    async def async_upload(
         self,
         backup: AgentBackup,
-        encoded_meta: str,
         stream: AsyncIterator[bytes],
         on_progress: OnProgressCallback,
     ) -> None:
-        env, base_args = self._build_env_and_args()
-        async with self._lock:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    self._binary,
-                    *base_args,
-                    "backup",
+        """Upload unpacked inner tars when unencrypted, or raw stream if encrypted."""
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(backup.as_dict()).encode("utf-8")
+        ).decode("ascii")
+    
+        if backup.protected:
+            async with self._lock:
+                await self._run_backup_with_logs(
                     "--stdin",
                     "--stdin-filename",
                     f"{backup.backup_id}.tar",
                     "--tag",
                     f"{ID_PREFIX}{backup.backup_id}",
                     "--tag",
-                    f"{META_PREFIX}{encoded_meta}",
+                    f"{META_PREFIX}{encoded}",
                     "--tag",
                     MODE_RAW,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
+                    backup_id=backup.backup_id,
+                    expected_bytes=backup.size,
+                    on_progress=on_progress,
+                    stdin_stream=stream,
                 )
-            except OSError as err:
-                raise BackupAgentError(f"Failed to execute restic: {err}") from err
+            return
     
-            assert proc.stdin is not None
+        work_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="futo_ha_up_"))
+        try:
+            outer_tar = work_dir / f"{backup.backup_id}.tar"
+            stage_dir = work_dir / "stage"
+            await asyncio.to_thread(stage_dir.mkdir)
+    
             bytes_sent = 0
-            stream_failed = False
+            handle = await asyncio.to_thread(outer_tar.open, "wb")
             try:
                 async for chunk in stream:
-                    proc.stdin.write(chunk)
-                    await proc.stdin.drain()
+                    await asyncio.to_thread(handle.write, chunk)
                     bytes_sent += len(chunk)
                     on_progress(bytes_uploaded=bytes_sent)
-            except BaseException:
-                stream_failed = True
-                if proc.returncode is None:
-                    proc.terminate()
-                raise
             finally:
-                with suppress(OSError):
-                    proc.stdin.close()
-                    await proc.stdin.wait_closed()
-                if stream_failed:
-                    await proc.communicate()
+                await asyncio.to_thread(handle.close)
     
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                raise BackupAgentError(
-                    f"restic upload failed: {stderr.decode(errors='replace').strip()}"
+            await asyncio.to_thread(_unpack_outer_tar, outer_tar, stage_dir)
+            await asyncio.to_thread(outer_tar.unlink, True)
+    
+            async with self._lock:
+                await self._run_backup_with_logs(
+                    ".",
+                    "--tag",
+                    f"{ID_PREFIX}{backup.backup_id}",
+                    "--tag",
+                    f"{META_PREFIX}{encoded}",
+                    "--tag",
+                    MODE_UNPACKED,
+                    backup_id=backup.backup_id,
+                    expected_bytes=backup.size,
+                    cwd=stage_dir,
+                    on_progress=on_progress,
                 )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, work_dir, True)
     
     async def _find_snapshots(self) -> list[tuple[str, AgentBackup, list[str]]]:
         raw = await self._run("snapshots", "--json")
@@ -340,8 +477,133 @@ class ResticClient:
                     return snap_id, backup, tags
         raise BackupNotFound(f"Backup {backup_id} not found")
     
+    async def _run_restore_with_logs(
+        self,
+        snap_id: str,
+        target_dir: Path,
+        backup_id: str,
+        expected_bytes: int = 0,
+    ) -> None:
+        """Run `restic restore --json` and emit throttled progress logs."""
+        env, base_args = self._build_env_and_args()
+        cmd = [
+            self._binary,
+            *base_args,
+            "restore",
+            "--json",
+            snap_id,
+            "--target",
+            str(target_dir),
+        ]
+        _LOGGER.info("Starting restic restore for %s", backup_id)
+    
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as err:
+            raise BackupAgentError(f"Failed to execute restic: {err}") from err
+    
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+    
+        stderr_chunks: list[bytes] = []
+    
+        async def _drain_stderr() -> None:
+            while chunk := await proc.stderr.read(4096):
+                stderr_chunks.append(chunk)
+    
+        async def _read_json_events() -> None:
+            last_log = 0.0
+            while raw_line := await proc.stdout.readline():
+                line = raw_line.decode(errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    _LOGGER.debug("restic restore [%s]: %s", backup_id, line)
+                    continue
+    
+                msg_type = event.get("message_type")
+                if msg_type == "status":
+                    now = time.monotonic()
+                    if now - last_log >= 10.0:
+                        last_log = now
+                        bytes_done = int(event.get("bytes_restored", 0))
+                        total_bytes = int(event.get("total_bytes", 0)) or expected_bytes
+                        if total_bytes > 0:
+                            pct = min(100.0, (bytes_done / total_bytes) * 100.0)
+                        else:
+                            pct = float(event.get("percent_done", 0.0)) * 100.0
+                        _LOGGER.info(
+                            "restic restore %s: %.1f%% (%d / %d bytes, %d files)",
+                            backup_id,
+                            pct,
+                            bytes_done,
+                            total_bytes,
+                            event.get("files_restored", 0),
+                        )
+                elif msg_type == "summary":
+                    _LOGGER.info(
+                        "restic restore %s finished: %d bytes across %d files",
+                        backup_id,
+                        event.get("bytes_restored", 0),
+                        event.get("files_restored", 0),
+                    )
+                elif msg_type == "error":
+                    _LOGGER.warning(
+                        "restic restore %s warning on %s: %s",
+                        backup_id,
+                        event.get("item", ""),
+                        event.get("error", {}).get("message", line),
+                    )
+    
+        stderr_task = asyncio.create_task(_drain_stderr())
+        stdout_task = asyncio.create_task(_read_json_events())
+        try:
+            await asyncio.gather(stdout_task, stderr_task)
+            await proc.wait()
+        except BaseException:
+            if proc.returncode is None:
+                proc.terminate()
+            stdout_task.cancel()
+            stderr_task.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await proc.wait()
+            raise
+    
+        if proc.returncode != 0:
+            err_text = b"".join(stderr_chunks).decode(errors="replace").strip()
+            raise BackupAgentError(f"restic restore failed: {err_text}")
+    
     async def async_download(self, backup_id: str) -> AsyncIterator[bytes]:
-        snap_id, _, tags = await self.async_get(backup_id)
+        snap_id, backup, tags = await self.async_get(backup_id)
+        total_bytes = backup.size or 0
+        bytes_read = 0
+        last_log = 0.0
+    
+        def _log_download_progress(chunk_len: int) -> None:
+            nonlocal bytes_read, last_log
+            bytes_read += chunk_len
+            now = time.monotonic()
+            if now - last_log >= 10.0:
+                last_log = now
+                if total_bytes > 0:
+                    pct = min(100.0, (bytes_read / total_bytes) * 100.0)
+                    _LOGGER.info(
+                        "restic download %s: %.1f%% (%d / %d bytes)",
+                        backup_id,
+                        pct,
+                        bytes_read,
+                        total_bytes,
+                    )
+                else:
+                    _LOGGER.info("restic download %s: %d bytes", backup_id, bytes_read)
+    
         if MODE_UNPACKED in tags:
             work_dir = Path(
                 await asyncio.to_thread(tempfile.mkdtemp, prefix="futo_ha_dl_")
@@ -351,11 +613,17 @@ class ResticClient:
                 await asyncio.to_thread(restored_dir.mkdir)
                 out_tar = work_dir / f"{backup_id}.tar"
                 async with self._lock:
-                    await self._run("restore", snap_id, "--target", str(restored_dir))
+                    await self._run_restore_with_logs(
+                        snap_id,
+                        restored_dir,
+                        backup_id=backup_id,
+                        expected_bytes=total_bytes,
+                    )
                 await asyncio.to_thread(_repack_outer_tar, restored_dir, out_tar)
                 handle = await asyncio.to_thread(out_tar.open, "rb")
                 try:
                     while chunk := await asyncio.to_thread(handle.read, CHUNK_SIZE):
+                        _log_download_progress(len(chunk))
                         yield chunk
                 finally:
                     await asyncio.to_thread(handle.close)
@@ -383,6 +651,7 @@ class ResticClient:
         completed = False
         try:
             while chunk := await proc.stdout.read(CHUNK_SIZE):
+                _log_download_progress(len(chunk))
                 yield chunk
             stderr = await proc.stderr.read()
             await proc.wait()
