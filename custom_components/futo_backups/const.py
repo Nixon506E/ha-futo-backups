@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 DOMAIN = "futo_backups"
-DEFAULT_PROXY_URL = "http://127.0.0.1:1434"
+DEFAULT_PROXY_URL = "http://127.0.0.1:22677"
 SCAN_INTERVAL = timedelta(minutes=30)
 
 CACHE_DIR_NAME = "futo_backups_cache"
