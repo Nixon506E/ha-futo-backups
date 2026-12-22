@@ -43,7 +43,7 @@ async def async_setup_entry(
         try:
             return await client.async_get_repo_stats()
         except BackupAgentError as err:
-            raise UpdateFailed(f"Failed to query restic-proxy: {err}") from err
+            raise UpdateFailed(f"Failed to query restic endpoint: {err}") from err
 
     coordinator: DataUpdateCoordinator[dict[str, Any]] = DataUpdateCoordinator(
         hass,
@@ -55,7 +55,21 @@ async def async_setup_entry(
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = FutoBackupsData(client=client, coordinator=coordinator)
-    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+
+    last_options = dict(entry.options)
+
+    async def _async_handle_update(
+        hass: HomeAssistant, updated_entry: FutoBackupsConfigEntry
+    ) -> None:
+        """Reload only when options change; refresh agent name on title rename."""
+        nonlocal last_options
+        if dict(updated_entry.options) != last_options:
+            last_options = dict(updated_entry.options)
+            await hass.config_entries.async_reload(updated_entry.entry_id)
+            return
+        async_notify_backup_agents_listeners(hass)
+
+    entry.async_on_unload(entry.add_update_listener(_async_handle_update))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     def _notify_listeners() -> None:
@@ -64,13 +78,6 @@ async def async_setup_entry(
     entry.async_on_unload(_notify_listeners)
     _notify_listeners()
     return True
-
-
-async def _async_reload_entry(
-    hass: HomeAssistant, entry: FutoBackupsConfigEntry
-) -> None:
-    """Reload when options (such as a rotated session token) change."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(

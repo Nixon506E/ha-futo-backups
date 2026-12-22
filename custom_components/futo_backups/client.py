@@ -701,14 +701,19 @@ class ResticClient:
         """Collect snapshot count, logical size, and deduplicated repo size."""
         async with self._lock:
             snaps = await self._find_snapshots()
-            raw_stats = await self._run("stats", "--mode", "raw-data", "--json")
-            stats = json.loads(raw_stats or b"{}")
+            stats: dict[str, Any] = {}
+            try:
+                raw_stats = await self._run("stats", "--mode", "raw-data", "--json")
+                stats = json.loads(raw_stats or b"{}")
+            except (BackupAgentError, ValueError) as err:
+                _LOGGER.warning("Skipping raw-data stats for %s: %s", self._cache_dir, err)
+        
             dates = [b.date for _, b, _ in snaps if b.date]
             return {
                 "snapshot_count": len(snaps),
                 "logical_bytes": sum(b.size for _, b, _ in snaps),
-                "stored_bytes": stats.get("total_size", 0),
-                "blob_count": stats.get("total_blob_count", 0),
+                "stored_bytes": stats.get("total_size"),
+                "blob_count": stats.get("total_blob_count"),
                 "compression_ratio": stats.get("compression_ratio"),
                 "last_backup": max(dates) if dates else None,
             }
