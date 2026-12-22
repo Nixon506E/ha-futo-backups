@@ -8,7 +8,6 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 import gzip
 import hashlib
-import io
 import json
 import logging
 import os
@@ -138,47 +137,53 @@ def _decompress_member_fast(gz_path: Path, plain_path: Path) -> None:
                 check=True,
             )
         return
-
+    
     with gzip.open(gz_path, "rb") as src, plain_path.open("wb") as dst:
         shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
 
 
+def _is_gzip_file(path: Path) -> bool:
+    """Return True only when path begins with the 2-byte gzip magic header."""
+    with path.open("rb") as src:
+        return src.read(2) == b"\x1f\x8b"
+
+
 def _unpack_outer_tar(outer_tar: Path, stage_dir: Path) -> None:
-        """Extract outer .tar and unpack top-level Home Assistant component archives."""
-        unpacked_members: list[dict[str, Any]] = []
-        with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
-            outer.extractall(stage_dir, filter="data")
-        
-        outer_tar.unlink(missing_ok=True)
-        
-        for archive_path in sorted(stage_dir.iterdir()):
-            if not archive_path.is_file():
-                continue
-            name = archive_path.name
-            if name.endswith(".tar.gz") and _is_gzip_file(archive_path):
-                stem = name.removesuffix(".tar.gz")
-                plain_tar = stage_dir / f"{stem}.tar"
-                _decompress_member_fast(archive_path, plain_tar)
-                archive_path.unlink()
-                gzipped = True
-            elif name.endswith(".tar"):
-                stem = name.removesuffix(".tar")
-                plain_tar = archive_path
-                gzipped = False
-            else:
-                continue
-        
-            member_dir = stage_dir / stem
-            member_dir.mkdir(exist_ok=True)
-            with tarfile.open(plain_tar, "r:", bufsize=CHUNK_SIZE) as inner:
-                inner.extractall(member_dir, filter="data")
-            plain_tar.unlink()
-            unpacked_members.append({"name": stem, "gzipped": gzipped})
-        
-        (stage_dir / MANIFEST_FILE).write_text(
-            json.dumps({"unpacked_tar_members": unpacked_members}),
-            encoding="utf-8",
-        )
+    """Extract outer .tar and unpack top-level Home Assistant component archives."""
+    unpacked_members: list[dict[str, Any]] = []
+    with tarfile.open(outer_tar, "r:", bufsize=CHUNK_SIZE) as outer:
+        outer.extractall(stage_dir, filter="data")
+    
+    outer_tar.unlink(missing_ok=True)
+    
+    for archive_path in sorted(stage_dir.iterdir()):
+        if not archive_path.is_file():
+            continue
+        name = archive_path.name
+        if name.endswith(".tar.gz") and _is_gzip_file(archive_path):
+            stem = name.removesuffix(".tar.gz")
+            plain_tar = stage_dir / f"{stem}.tar"
+            _decompress_member_fast(archive_path, plain_tar)
+            archive_path.unlink()
+            gzipped = True
+        elif name.endswith(".tar"):
+            stem = name.removesuffix(".tar")
+            plain_tar = archive_path
+            gzipped = False
+        else:
+            continue
+    
+        member_dir = stage_dir / stem
+        member_dir.mkdir(exist_ok=True)
+        with tarfile.open(plain_tar, "r:", bufsize=CHUNK_SIZE) as inner:
+            inner.extractall(member_dir, filter="data")
+        plain_tar.unlink()
+        unpacked_members.append({"name": stem, "gzipped": gzipped})
+    
+    (stage_dir / MANIFEST_FILE).write_text(
+        json.dumps({"unpacked_tar_members": unpacked_members}),
+        encoding="utf-8",
+    )
 
 
 def _tar_member_header(path: Path, arcname: str) -> bytes:
