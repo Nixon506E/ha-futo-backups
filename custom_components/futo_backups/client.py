@@ -134,9 +134,14 @@ def _decompress_member_fast(
     """Decompress one .tar.gz using native pigz/gzip with live input byte progress."""
     decompressor = shutil.which("pigz") or shutil.which("gzip")
     if decompressor:
+        cmd = (
+            [decompressor, "-p", "2", "-d", "-c"]
+            if Path(decompressor).name == "pigz"
+            else [decompressor, "-d", "-c"]
+        )
         with gz_path.open("rb") as src, plain_path.open("wb") as dst:
             proc = subprocess.Popen(
-                [decompressor, "-d", "-c"],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=dst,
                 stderr=subprocess.PIPE,
@@ -170,7 +175,6 @@ def _decompress_member_fast(
             dst.write(chunk)
             if on_input_bytes is not None and src.myfileobj is not None:
                 on_input_bytes(src.myfileobj.tell())
-
 
 
 def _is_gzip_file(path: Path) -> bool:
@@ -379,13 +383,23 @@ class ResticClient:
         )
     
     def _build_env_and_args(self) -> tuple[dict[str, str], list[str]]:
+        tmp_dir = Path(self._staging_dir) / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         env = {
             **os.environ,
             "RESTIC_REPOSITORY": self._config["repository"],
             "RESTIC_PASSWORD": self._config["password"],
             "RESTIC_CACHE_DIR": self._cache_dir,
+            "TMPDIR": str(tmp_dir),
         }
-        extra_args: list[str] = ["--retry-lock", "2m"]
+        env.setdefault("GOGC", "20")
+        env.setdefault("GOMEMLIMIT", "4GiB")
+        extra_args: list[str] = [
+            "--retry-lock",
+            "2m",
+            "--read-concurrency",
+            "2",
+        ]
         if self._config.get("username"):
             env["RESTIC_REST_USERNAME"] = self._config["username"]
         if self._config.get("rest_password"):
@@ -437,7 +451,14 @@ class ResticClient:
     ) -> None:
         """Run `restic backup --json` and emit throttled progress logs."""
         env, base_args = self._build_env_and_args()
-        cmd = [self._binary, *base_args, "backup", "--json", *backup_args]
+        cmd = [
+            self._binary,
+            *base_args,
+            "backup",
+            "--json",
+            "--no-scan",
+            *backup_args
+        ]
         _LOGGER.info("Starting restic backup for %s", backup_id)
     
         try:
