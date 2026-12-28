@@ -94,7 +94,7 @@ async def async_ensure_restic_binary(hass: HomeAssistant) -> str:
 
         asset = f"restic_{RESTIC_VERSION}_linux_{arch}.bz2"
         base_url = (
-            f"https://github.com{RESTIC_VERSION}"
+            f"https://github.com/restic/restic/releases/download/v{RESTIC_VERSION}"
         )
         session = async_get_clientsession(hass)
 
