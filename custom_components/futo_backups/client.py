@@ -404,13 +404,21 @@ class ResticClient:
             env["RESTIC_REST_PASSWORD"] = self._config["rest_password"]
         return env, extra_args
     
-    async def _run(
+        async def _run(
         self, *args: str, cwd: Path | None = None, timeout: float = 180.0
     ) -> bytes:
         env, base_args = self._build_env_and_args()
         cmd_args = list(args)
         if cmd_args and cmd_args[0] == "snapshots" and "--no-lock" not in cmd_args:
             cmd_args.insert(1, "--no-lock")
+
+        started = time.monotonic()
+        _LOGGER.debug(
+            "Running restic command: %s %s (repo=%s)",
+            " ".join(base_args),
+            " ".join(cmd_args),
+            self._config.get("repository"),
+        )
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -424,6 +432,7 @@ class ResticClient:
                 env=env,
             )
         except OSError as err:
+            _LOGGER.error("Failed to execute restic (%s): %s", " ".join(cmd_args), err)
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
 
         assert proc.stdout is not None
@@ -443,6 +452,7 @@ class ResticClient:
                 await asyncio.gather(out_task, err_task)
                 await proc.wait()
         except TimeoutError as err:
+            elapsed = time.monotonic() - started
             if proc.returncode is None:
                 proc.terminate()
                 with suppress(TimeoutError):
@@ -455,17 +465,39 @@ class ResticClient:
             err_task.cancel()
             await asyncio.gather(out_task, err_task, return_exceptions=True)
             partial_err = b"".join(stderr_chunks).decode(errors="replace").strip()
+            _LOGGER.warning(
+                "restic %s timed out after %.1fs (partial stderr=%r)",
+                args[0],
+                elapsed,
+                partial_err,
+            )
             raise BackupAgentError(
                 f"restic {args[0]} timed out after {timeout:.0f}s"
                 + (f": {partial_err}" if partial_err else "")
             ) from err
 
+        elapsed = time.monotonic() - started
         stdout = b"".join(stdout_chunks)
         stderr = b"".join(stderr_chunks)
+        err_text = stderr.decode(errors="replace").strip()
+
         if proc.returncode != 0:
-            raise BackupAgentError(
-                f"restic {args[0]} failed: {stderr.decode(errors='replace').strip()}"
+            _LOGGER.warning(
+                "restic %s exited with code %s in %.2fs: %s",
+                args[0],
+                proc.returncode,
+                elapsed,
+                err_text or "<empty stderr>",
             )
+            raise BackupAgentError(f"restic {args[0]} failed: {err_text}")
+
+        _LOGGER.debug(
+            "restic %s succeeded in %.2fs (%d stdout bytes%s)",
+            args[0],
+            elapsed,
+            len(stdout),
+            f", stderr={err_text!r}" if err_text else "",
+        )
         return stdout
     
     async def _run_backup_with_logs(
