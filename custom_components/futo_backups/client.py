@@ -408,30 +408,60 @@ class ResticClient:
         self, *args: str, cwd: Path | None = None, timeout: float = 180.0
     ) -> bytes:
         env, base_args = self._build_env_and_args()
+        cmd_args = list(args)
+        if cmd_args and cmd_args[0] == "snapshots" and "--no-lock" not in cmd_args:
+            cmd_args.insert(1, "--no-lock")
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._binary,
                 *base_args,
-                *args,
+                *cmd_args,
                 cwd=str(cwd) if cwd is not None else None,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
             )
         except OSError as err:
             raise BackupAgentError(f"Failed to execute restic: {err}") from err
-    
+
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+
+        async def _drain(stream: asyncio.StreamReader, sink: list[bytes]) -> None:
+            while chunk := await stream.read(4096):
+                sink.append(chunk)
+
+        out_task = asyncio.create_task(_drain(proc.stdout, stdout_chunks))
+        err_task = asyncio.create_task(_drain(proc.stderr, stderr_chunks))
+
         try:
             async with asyncio.timeout(timeout):
-                stdout, stderr = await proc.communicate()
+                await asyncio.gather(out_task, err_task)
+                await proc.wait()
         except TimeoutError as err:
             if proc.returncode is None:
                 proc.terminate()
-                await proc.wait()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(5.0):
+                        await proc.wait()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            out_task.cancel()
+            err_task.cancel()
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
+            partial_err = b"".join(stderr_chunks).decode(errors="replace").strip()
             raise BackupAgentError(
                 f"restic {args[0]} timed out after {timeout:.0f}s"
+                + (f": {partial_err}" if partial_err else "")
             ) from err
-    
+
+        stdout = b"".join(stdout_chunks)
+        stderr = b"".join(stderr_chunks)
         if proc.returncode != 0:
             raise BackupAgentError(
                 f"restic {args[0]} failed: {stderr.decode(errors='replace').strip()}"
