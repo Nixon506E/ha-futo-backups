@@ -397,8 +397,6 @@ class ResticClient:
         extra_args: list[str] = [
             "--retry-lock",
             "2m",
-            "--read-concurrency",
-            "2",
         ]
         if self._config.get("username"):
             env["RESTIC_REST_USERNAME"] = self._config["username"]
@@ -455,6 +453,8 @@ class ResticClient:
             self._binary,
             *base_args,
             "backup",
+            "--read-concurrency",
+            "2",
             "--json",
             "--no-scan",
             *backup_args
