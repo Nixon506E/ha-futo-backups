@@ -409,7 +409,11 @@ class ResticClient:
     ) -> bytes:
         env, base_args = self._build_env_and_args()
         cmd_args = list(args)
-        if cmd_args and cmd_args[0] == "snapshots" and "--no-lock" not in cmd_args:
+        if (
+            cmd_args
+            and cmd_args[0] in ("snapshots", "stats")
+            and "--no-lock" not in cmd_args
+        ):
             cmd_args.insert(1, "--no-lock")
 
         started = time.monotonic()
@@ -483,10 +487,11 @@ class ResticClient:
 
         if proc.returncode != 0:
             _LOGGER.warning(
-                "restic %s exited with code %s in %.2fs: %s",
+                "restic %s exited with code %s in %.2fs (cache=%s): %s",
                 args[0],
                 proc.returncode,
                 elapsed,
+                self._cache_dir,
                 err_text or "<empty stderr>",
             )
             raise BackupAgentError(f"restic {args[0]} failed: {err_text}")
